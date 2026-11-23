@@ -3,13 +3,21 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
+	"github.com/cilium/cilium/pkg/ebpf"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
@@ -116,6 +124,173 @@ func run(ifaceName string) error {
 
 	var ev polmapVerdictEvent
 	for {
+		rec, err := rd.Read()
+		if err != nil {
+			if errors.Is(err, ringbuf.ErrClosed) {
+				fmt.Println("\ndetach")
+				return nil
+			}
 
+			fmt.Fprintf(os.Stderr, "ringbug read: %v\n", err)
+			continue
+		}
+
+		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.NativeEndian, &ev); err != nil {
+			fmt.Fprintf(os.Stderr, "event parsing: %v\n", err)
+
+			continue
+		}
+
+		var v, how string
+		switch ev.Verdict {
+		case 0:
+			v = "ALLOW"
+			how = fmt.Sprintf("prefixlen: %d", ev.MatchedPrefixlen)
+			if ev.ViaAgg != 0 {
+				how += " (aggregation)"
+			}
+		case 1:
+			v = "DENY"
+			how = fmt.Sprintf("prefixlen: %d", ev.MatchedPrefixlen)
+		default:
+			v = "DROP"
+			how = "no maching"
+		}
+
+		fmt.Printf("%s %s src=%-15s id=%-6d %s/%-5d %s\n",
+			time.Now().Format("15:04:05.000"), v,
+			ipv4(ev.Saddr), ev.Identity,
+			protoName(ev.Protocol), Ntohs(ev.Dport), how)
+	}
+}
+
+func ipcacheCmd(args []string) error {
+	if len(args) == 0 {
+		usage()
+	}
+
+	m, err := openPinned("ipcache")
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+
+	switch args[0] {
+	case "set":
+		if len(args) != 3 {
+			usage()
+		}
+		key, err := ipKey(args[1])
+		if err != nil {
+			return err
+		}
+
+		id, err := strconv.ParseUint(args[2], 10, 32)
+		if err != nil {
+			return fmt.Errorf("identity parsing: %w", err)
+		}
+		if err := m.Put(key, uint32(id)); err != nil {
+			return fmt.Errorf("ipcache write: %w", err)
+		}
+		fmt.Printf("%s -> identity %d\n", args[1], id)
+
+	case "del":
+		if len(args) != 2 {
+			usage()
+		}
+		key, err := ipKey(args[1])
+		if err != nil {
+			return err
+		}
+
+		if err := m.Delete(key); err != nil {
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				fmt.Printf("%s not in ipcache\n", args[1])
+				return nil
+			}
+
+			return err
+		}
+
+		fmt.Printf("delete %s\n", args[1])
+
+	case "dump":
+		var k uint32
+		var id uint32
+		n := 0
+		it := m.Iterate()
+		fmt.Printf("%-18s %s\n", "IP", "IDENTITY")
+		for it.Next(&k, &id) {
+			n++
+			fmt.Printf("%-18s %d\n", ipv4(k), id)
+		}
+		if err := it.Err(); err != nil {
+			return err
+		}
+		if n == 0 {
+			fmt.Println("empty")
+		}
+
+	default:
+		usage()
+	}
+
+	return nil
+}
+
+func openPinned(name string) (*ebpf.Map, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, name), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned %s  (check lpolmap run): %w", name, err)
+	}
+	return m, nil
+}
+
+func ipKey(s string) (uint32, error) {
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return 0, fmt.Errorf("IP parsing: %w", err)
+	}
+	if !a.Is4() {
+		return 0, fmt.Errorf("supports only ipv4")
+	}
+	b := a.As4()
+	return binary.NativeEndian.Uint32(b[:]), nil
+}
+
+func ipv4(be uint32) string {
+	var b [4]byte
+	binary.NativeEndian.PutUint32(b[:], be)
+	return netip.AddrFrom4(b).String()
+}
+
+func parsePorts(s string) (uint16, uint16, error) {
+	lo, hi, found := strings.Cut(s, "-")
+	a, err := strconv.ParseUint(strings.TrimSpace(lo), 10, 16)
+	if err != nil {
+		return 0, 0, fmt.Errorf("port parsed: %w", err)
+	}
+	if !found {
+		return uint16(a), uint16(a), nil
+	}
+	b, err := strconv.ParseUint(strings.TrimSpace(hi), 10, 16)
+	if err != nil {
+		return 0, 0, fmt.Errorf("port parsed: %w", err)
+	}
+	return uint16(a), uint16(b), nil
+}
+
+func protoName(p uint8) string {
+	switch p {
+	case 0:
+		return "any"
+	case 1:
+		return "ICMP"
+	case 6:
+		return "TCP"
+	case 17:
+		return "UDP"
+	default:
+		return strconv.Itoa(int(p))
 	}
 }
