@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/netip"
@@ -233,6 +234,161 @@ func ipcacheCmd(args []string) error {
 
 	default:
 		usage()
+	}
+
+	return nil
+}
+
+func policyCmd(args []string) error {
+	if len(args) == 0 {
+		usage()
+	}
+	if args[0] == "dump" {
+		return policyDump()
+	}
+	if args[0] != "add" && args[0] != "del" {
+		usage()
+	}
+
+	fs := flag.NewFlagSet("policy "+args[0], flag.ExitOnError)
+	identity := fs.Uint("identity", 0, "source identity (0 = all source)")
+	proto := fs.String("proto", "", "tcp | udp | icmp (omit = all protocol)")
+	ports := fs.String("ports", "", "P or LO-HI (omit = all ports)")
+	deny := fs.Bool("deny", false, "deny instead of allow")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	r := Rule{Identity: uint32(*identity), Dir: DirIngress, Deny: *deny}
+
+	switch strings.ToLower(*proto) {
+	case "":
+	case "tcp":
+		r.Proto = 6
+	case "udp":
+		r.Proto = 17
+	case "icmp":
+		r.Proto = 1
+	default:
+		return fmt.Errorf("unknown protocol %q", *proto)
+	}
+
+	if *ports != "" {
+		lo, hi, err := parsePorts(*ports)
+		if err != nil {
+			return err
+		}
+
+		r.PortLo, r.PortHi = lo, hi
+	}
+
+	keys, vals, err := r.Keys()
+	if err != nil {
+		return err
+	}
+
+	m, err := openPinned("policy")
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+
+	verb := "add"
+	for i, k := range keys {
+		if args[0] == "add" {
+			if err := m.Put(k, vals[i]); err != nil {
+				return fmt.Errorf("writing policy (map full?): %w", err)
+			}
+		} else {
+			verb = "delete"
+			if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				return fmt.Errorf("delete policy: %w", err)
+			}
+		}
+
+		fmt.Printf("%s: prefixlen=%-2d identity=%-6d %s/%-5d deny=%d\n",
+			verb, k.PrefixLen, k.Identity, protoName(k.Proto), Ntohs(k.DPort), vals[i].Deny)
+	}
+
+	if len(keys) > 1 {
+		fmt.Printf("\nport range split by prefix %d", len(keys))
+	}
+
+	return nil
+}
+
+func policyDump() error {
+	m, err := openPinned("policy")
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+
+	fmt.Printf("%-9s %-8s %-6s %-7s %-7s %-6s %s\n",
+		"PREFIXLEN", "IDENTITY", "DIR", "PROTO", "DPORT", "DENY", "wildcard")
+
+	var (
+		k PolicyKey
+		v PolicyEntry
+		n int
+	)
+	it := m.Iterate()
+	for it.Next(&k, &v) {
+		n++
+		dir := "ingress"
+		if k.Dir == DirEgress {
+			dir = "egress"
+		}
+		proto, dport := protoName(k.Proto), fmt.Sprint(Ntohs(k.DPort))
+		if k.Proto == 0 {
+			proto, dport = "any", "any"
+		} else if k.PrefixLen <= StaticPrefixBits+ProtoPrefixBits {
+			dport = "any"
+		}
+		fmt.Printf("%-9d %-8d %-6s %-7s %-7s %-6d %s\n",
+			k.PrefixLen, k.Identity, dir, proto, dport, v.Deny, wildcardLevel(k.PrefixLen))
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	if n == 0 {
+		fmt.Println("(empty. default deny)")
+	}
+	return nil
+}
+
+func wildcardLevel(plen uint32) string {
+	switch {
+	case plen < StaticPrefixBits:
+		return "invalid value (static part)"
+	case plen == StaticPrefixBits:
+		return "protocol / port wildcard"
+	case plen < StaticPrefixBits+ProtoPrefixBits:
+		return "procotol wildcard (invalid)"
+	case plen == StaticPrefixBits+ProtoPrefixBits:
+		return "port wildcard"
+	case plen < FullPrefixBits:
+		bits := plen - StaticPrefixBits - ProtoPrefixBits
+		return fmt.Sprintf("port /%d (%d)", bits, 1<<(PortPrefixBits-bits))
+	default:
+		return "fully concrete"
+	}
+}
+
+func showStats() error {
+	m, err := openPinned("stats")
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+
+	for i, name := range statNames {
+		var v uint64
+		if err := m.Lookup(uint32(i), &v); err != nil {
+			return fmt.Errorf("stats[%d]: %w", i, err)
+		}
+
+		fmt.Printf("%-32s %d\n", name, v)
 	}
 
 	return nil
