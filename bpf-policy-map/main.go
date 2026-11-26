@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cilium/cilium/pkg/ebpf"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"

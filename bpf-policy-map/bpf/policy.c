@@ -74,7 +74,7 @@ struct {
 
 struct {
   __uint(type, BPF_MAP_TYPE_LPM_TRIE);
-  __type(key, struct policy_len);
+  __type(key, struct policy_key);
   __type(value, struct policy_entry);
   __uint(pinning, LIBBPF_PIN_BY_NAME);
   __uint(max_entries, 16384);
@@ -126,7 +126,7 @@ static __always_inline int parse_tuple(struct __sk_buff *skb, struct tuple *t) {
   struct iphdr *ip = (void *)(eth + 1);
   if ((void *)(ip + 1) > data_end) return -1;
 
-  _u32 ihl = ip->ihl;
+  __u32 ihl = ip->ihl;
   if (ihl < 5) return -1;
 
   void *l4 = (void *)ip + ihl * 4;
@@ -149,4 +149,103 @@ static __always_inline int parse_tuple(struct __sk_buff *skb, struct tuple *t) {
   }
 
   return 0;
+}
+
+static __always_inline const struct policy_entry *
+policy_lookup(__u32 identity, __u8 dir, __u8 proto, __be16 dport, __u8 *via_agg) {
+  const struct policy_entry *spec = NULL, *agg = NULL;
+  struct policy_key key = {};
+
+  *via_agg = 0;
+
+  // always full prefix for search
+  key.prefixlen = FULL_PREFIX_BITS;
+  key.identity = identity;
+  key.dir = dir;
+  key.protocol = proto;
+  key.dport = dport;
+
+  spec = bpf_map_lookup_elem(&policy, &key);
+
+  if (spec && spec->precedence == PRECEDENCE_MAX) return spec;
+
+  key.identity = aggregate_for(identity);
+  if (key.identity != identity) agg = bpf_map_lookup_elem(&policy, &key);
+
+  if (!spec && !agg && key.identity != IDENTITY_UNKNOWN) {
+    key.identity = IDENTITY_UNKNOWN;
+    agg = bpf_map_lookup_elem(&policy, &key);
+  }
+
+  if (spec && agg) {
+    if (agg->precedence > spec->precedence) {
+      *via_agg = 1;
+      return agg;
+    }
+
+    if (spec->precedence > agg->precedence) return spec;
+    if (agg->lpm_prefix_length > spec->lpm_prefix_length) {
+      *via_agg = 1;
+      return agg;
+    }
+
+    return spec;
+  }
+
+  if (spec) return spec;
+  if (agg) {
+    *via_agg = 1;
+    return agg;
+  }
+
+  return NULL;
+}
+
+SEC("tc")
+int policy_ingress(struct __sk_buff *skb) {
+  struct tuple t;
+  if (parse_tuple(skb, &t) < 0) return TC_ACT_OK;
+
+  bump(ST_SEEN);
+
+  __u32 identity = IDENTITY_WORLD;
+  __u32 *id = bpf_map_lookup_elem(&ipcache, &t.saddr);
+  if (id) identity = *id;
+
+  __u8 via_agg = 0;
+  const struct policy_entry *e =
+    policy_lookup(identity, DIR_INGRESS, t.protocol, t.dport, &via_agg);
+
+  __u8 verdict;
+  __u32 matched = 0;
+
+  if (!e) {
+    verdict = 2;
+    bump(ST_NO_POLICY);
+  } else {
+    matched = STATIC_PREFIX_BITS + e->lpm_prefix_length;
+    if (e->deny) {
+      verdict = 1;
+      bump(ST_DENY);
+    } else {
+      verdict = 0;
+      bump(via_agg ? ST_ALLOW_AGG : ST_ALLOW_SPEC);
+    }
+  }
+
+  struct verdict_event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
+  if (ev) {
+    ev->saddr = t.saddr;
+    ev->identity = identity;
+    ev->matched_prefixlen = matched;
+    ev->dport = t.dport;
+    ev->protocol = t.protocol;
+    ev->verdict = verdict;
+    ev->via_agg = via_agg;
+    ev->pad[0] = 0; ev->pad[1] = 0; ev->pad[2] = 0;
+
+    bpf_ringbuf_submit(ev, 0);
+  }
+
+  return verdict == 0 ? TC_ACT_OK : TC_ACT_SHOT;
 }
